@@ -8,12 +8,12 @@ const QUALITIES = [
 ];
 
 /** Camera and Screen tabs share the stage; `mode` decides the controls and copy. */
-export function VideoView({ mode, phone, phoneState, stream, linkState, stats, control, recorder, outStream, clean, onToggleClean }) {
+export function VideoView({ mode, phone, reconnecting, phoneState, stream, linkState, stats, control, recorder, outStream, clean, onToggleClean }) {
   const s = phoneState || {};
   const source = s.source || 'camera';
   const isScreen = mode === 'screen';
-  const showing = !!(stream?.getVideoTracks().length && s.hasVideo && (isScreen ? source === 'screen' : source === 'camera' && s.cam));
-  const live = showing && linkState === 'live';
+  const showing = !!(s.hasVideo && (isScreen ? source === 'screen' : source === 'camera' && s.cam));
+  const live = showing && !reconnecting && linkState === 'live';
 
   let placeholder = null;
   if (!phone) {
@@ -44,8 +44,13 @@ export function VideoView({ mode, phone, phoneState, stream, linkState, stats, c
     );
   }
 
-  const banner =
-    phone && showing && linkState !== 'live'
+  const banner = !phone
+    ? null
+    : reconnecting
+    ? 'Phone disconnected, waiting for it to come back…'
+    : s.videoError
+    ? s.videoError
+    : showing && linkState !== 'live'
       ? linkState === 'lost'
         ? 'Video link interrupted, retrying…'
         : 'Connecting video…'
@@ -72,7 +77,7 @@ export function VideoView({ mode, phone, phoneState, stream, linkState, stats, c
               <Icon name="flip" size={16} /> {s.facing === 'front' ? 'Front' : 'Back'}
             </button>
             <div className="seg" role="radiogroup" aria-label="Video quality">
-              {QUALITIES.map(([k, label]) => (
+              {(s.autoQuality ? [['auto', 'Auto'], ...QUALITIES] : QUALITIES).map(([k, label]) => (
                 <button key={k} role="radio" aria-checked={s.quality === k} className={s.quality === k ? 'active' : ''} disabled={!phone} onClick={() => control('quality', k)}>
                   {label}
                 </button>
@@ -84,11 +89,14 @@ export function VideoView({ mode, phone, phoneState, stream, linkState, stats, c
         {live && stats?.width && (
           <span className="muted small num">
             {stats.width}×{stats.height} · {stats.fps ?? '—'} fps · {stats.rtt ?? '—'} ms
+            {stats.kbps != null && ` · ${(stats.kbps / 1000).toFixed(1)} Mbps`}
+            {stats.lossPct ? ` · ${stats.lossPct}% loss` : ''}
+            {stats.relayed && ' · over cable/TCP'}
           </span>
         )}
         <button
           className={`btn ${recorder.recording ? 'danger' : 'secondary'}`}
-          disabled={!live}
+          disabled={!live && !recorder.recording}
           onClick={() => (recorder.recording ? recorder.stop() : recorder.start(stream, outStream))}
         >
           <Icon name={recorder.recording ? 'stop' : 'record'} size={14} /> {recorder.recording ? 'Stop' : 'Record'}

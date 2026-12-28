@@ -9,7 +9,7 @@ export const defaultSettings: Settings = {
   mic: true,
   cam: true,
   facing: 'back',
-  quality: 'medium',
+  quality: 'auto',
   voiceProcessing: true,
 };
 

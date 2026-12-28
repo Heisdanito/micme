@@ -27,3 +27,19 @@ export function tuneOpus(sdp, { bitrate = 128000 } = {}) {
   const line = `a=fmtp:${pt} ${[...map].map(([k, v]) => (v === '' ? k : `${k}=${v}`)).join(';')}`;
   return sdp.replace(existing[0], line);
 }
+
+/**
+ * WebRTC assumes a slow internet link and starts video tiny and blurry for
+ * several seconds. MicMe links are local, so ask the phone to start higher;
+ * congestion control still backs off if the link can't take it.
+ */
+export function boostVideoStart(sdp, kbps = 2000) {
+  const param = `x-google-start-bitrate=${kbps}`;
+  let out = sdp;
+  for (const [line, pt] of sdp.matchAll(/^a=rtpmap:(\d+) (?:H264|VP8|VP9)\/90000$/gim)) {
+    const fmtp = new RegExp(`^a=fmtp:${pt} [^\\r\\n]*`, 'm');
+    if (fmtp.test(out)) out = out.replace(fmtp, (l) => `${l};${param}`);
+    else out = out.replace(line, `${line}\r\na=fmtp:${pt} ${param}`);
+  }
+  return out;
+}

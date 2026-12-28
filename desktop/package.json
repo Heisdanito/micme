@@ -1,7 +1,7 @@
 {
   "name": "micme-desktop",
   "productName": "MicMe",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Use your phone as a microphone and camera for your computer over hotspot, Wi-Fi or USB.",
   "author": "Heisdanito",
   "license": "MIT",
@@ -11,7 +11,7 @@
     "dev": "concurrently -k -n vite,electron -c magenta,cyan \"vite\" \"wait-on tcp:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 node scripts/electron.cjs\"",
     "build:renderer": "vite build",
     "start": "npm run build:renderer && node scripts/electron.cjs",
-    "test": "node --test test/core.test.cjs test/sdp.test.mjs",
+    "test": "node --test test/core.test.cjs test/turn.test.cjs test/sdp.test.mjs test/stream.test.mjs",
     "dist": "npm run build:renderer && electron-builder --win",
     "dist:dir": "npm run build:renderer && electron-builder --win --dir"
   },

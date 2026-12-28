@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
@@ -18,6 +19,7 @@ import okio.ByteString.Companion.toByteString
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Captures the mic and streams raw PCM16 (48 kHz mono, 20 ms frames) to the
@@ -55,6 +57,7 @@ class PcmStreamer(
     thread = Thread({ captureLoop() }, "micme-audio").also { it.start() }
   }
 
+  @Synchronized
   fun stop() {
     running = false
     open = false
@@ -62,6 +65,8 @@ class PcmStreamer(
     socket = null
     thread?.interrupt()
     thread = null
+    client.dispatcher.executorService.shutdown()
+    client.connectionPool.evictAll()
     onState("stopped", null)
   }
 
@@ -72,6 +77,7 @@ class PcmStreamer(
     }
   }
 
+  @Synchronized
   private fun connect() {
     if (!running) return
     onState("connecting", null)
@@ -109,78 +115,118 @@ class PcmStreamer(
     }.start()
   }
 
-  @SuppressLint("MissingPermission")
-  private fun createRecorder(): AudioRecord {
-    val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-    val source = if (voiceProcessing) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
-    val rec = AudioRecord(source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(min, FRAME_SAMPLES * 2 * 4))
-    if (voiceProcessing) {
-      val id = rec.audioSessionId
-      if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(id)?.enabled = true
-      if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(id)?.enabled = true
-      if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(id)?.enabled = true
+  private class Recorder(val rec: AudioRecord, private val effects: List<AudioEffect>) {
+    fun release() {
+      effects.forEach { runCatching { it.release() } }
+      runCatching { rec.stop() }
+      rec.release()
     }
-    return rec
   }
 
+  /** Returns null when the mic can't be opened right now (a call, another app). */
+  @SuppressLint("MissingPermission")
+  private fun openRecorder(): Recorder? {
+    val minBytes = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+    val clean = voiceProcessing
+    val source = if (clean) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
+    val rec = try {
+      AudioRecord(source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBytes, FRAME_SAMPLES * 2 * 4))
+    } catch (_: IllegalArgumentException) {
+      return null
+    }
+    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+      rec.release()
+      return null
+    }
+    val effects = mutableListOf<AudioEffect>()
+    if (clean) {
+      val id = rec.audioSessionId
+      runCatching {
+        if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(id)?.let { effects += it }
+        if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(id)?.let { effects += it }
+        if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(id)?.let { effects += it }
+        effects.forEach { it.enabled = true }
+      }
+    }
+    val recorder = Recorder(rec, effects)
+    try {
+      rec.startRecording()
+    } catch (_: IllegalStateException) {
+      recorder.release()
+      return null
+    }
+    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+      recorder.release()
+      return null
+    }
+    return recorder
+  }
+
+  /** Reopens the mic with a growing pause for as long as the session runs. */
   private fun captureLoop() {
     Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+    var failures = 0
+    try {
+      while (running) {
+        restartRecorder = false
+        val recorder = openRecorder()
+        if (recorder != null) {
+          if (failures > 0) onState(if (open) "streaming" else "connecting", null)
+          val frames = try {
+            pump(recorder.rec)
+          } finally {
+            recorder.release()
+          }
+          if (frames > 0) failures = 0
+          if (restartRecorder) continue
+        }
+        if (!running) return
+        failures++
+        if (failures == 3) onState("error", "The microphone is busy. MicMe will continue as soon as it's free.")
+        Thread.sleep(min(3000L, 250L * failures))
+      }
+    } catch (_: InterruptedException) {
+      // stop() was called
+    } catch (e: Exception) {
+      if (running) onState("error", e.message ?: "Audio capture failed")
+    }
+  }
+
+  /** Streams until stopped, reconfigured, or the mic fails. Returns frames read. */
+  private fun pump(rec: AudioRecord): Long {
     val frame = ShortArray(FRAME_SAMPLES)
     val bytes = ByteArray(FRAME_SAMPLES * 2)
     val silence = ByteArray(FRAME_SAMPLES * 2).toByteString()
-    var rec: AudioRecord? = null
     var lastLevel = 0L
-    try {
-      rec = createRecorder()
-      if (rec.state != AudioRecord.STATE_INITIALIZED) {
-        onState("error", "Microphone is unavailable. Close other apps using the mic and try again.")
-        return
+    var frames = 0L
+    while (running && !restartRecorder) {
+      var read = 0
+      while (read < FRAME_SAMPLES) {
+        val n = rec.read(frame, read, FRAME_SAMPLES - read)
+        if (n <= 0) return frames // the audio device went away; reopen it
+        read += n
       }
-      rec.startRecording()
-      while (running && !Thread.currentThread().isInterrupted) {
-        if (restartRecorder) {
-          restartRecorder = false
-          rec?.stop()
-          rec?.release()
-          rec = createRecorder()
-          rec.startRecording()
-        }
-        val r = rec ?: break
-        var read = 0
-        while (read < FRAME_SAMPLES && running) {
-          val n = r.read(frame, read, FRAME_SAMPLES - read)
-          if (n <= 0) break
-          read += n
-        }
-        if (read < FRAME_SAMPLES) continue
+      frames++
 
-        var peak = 0
-        for (i in 0 until FRAME_SAMPLES) {
-          val s = frame[i].toInt()
-          peak = max(peak, abs(s))
-          bytes[i * 2] = (s and 0xff).toByte()
-          bytes[i * 2 + 1] = ((s shr 8) and 0xff).toByte()
-        }
-
-        val ws = socket
-        if (open && ws != null && ws.queueSize() < MAX_QUEUE_BYTES) {
-          ws.send(if (muted) silence else bytes.toByteString(0, bytes.size))
-        }
-
-        val now = System.currentTimeMillis()
-        if (now - lastLevel > 100) {
-          lastLevel = now
-          onLevel(if (muted) 0.0 else peak / 32768.0)
-        }
+      var peak = 0
+      for (i in 0 until FRAME_SAMPLES) {
+        val s = frame[i].toInt()
+        peak = max(peak, abs(s))
+        bytes[i * 2] = (s and 0xff).toByte()
+        bytes[i * 2 + 1] = ((s shr 8) and 0xff).toByte()
       }
-    } catch (e: Exception) {
-      if (running) onState("error", e.message ?: "Audio capture failed")
-    } finally {
-      try {
-        rec?.stop()
-      } catch (_: Exception) {
+
+      val ws = socket
+      if (open && ws != null && ws.queueSize() < MAX_QUEUE_BYTES) {
+        ws.send(if (muted) silence else bytes.toByteString(0, bytes.size))
       }
-      rec?.release()
+
+      val now = System.currentTimeMillis()
+      if (now - lastLevel > 100) {
+        lastLevel = now
+        onLevel(if (muted) 0.0 else peak / 32768.0)
+      }
     }
+    return frames
   }
 }

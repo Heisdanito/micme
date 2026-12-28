@@ -16,14 +16,15 @@
 | | Feature |
 |---|---|
 | 🎙️ | **Phone → PC microphone.** Raw 48 kHz audio streamed natively, the same way MicStream and WO Mic work, with optional noise suppression, echo cancellation and auto gain. On the PC: volume boost up to 300%, a level meter, and output to any device (pick a virtual cable to use it as a mic in Zoom, Discord, OBS and so on). |
-| 📷 | **Phone → PC camera.** 360p / 720p / 1080p, front or back camera, switchable live from either device. |
+| 📷 | **Phone → PC camera.** Auto / 360p / 720p / 1080p, front or back camera, switchable live from either device. |
 | 📱 | **Phone screen sharing** (Android). Mirror the phone screen to the PC; it keeps streaming while you use other apps. |
 | 📁 | **Two-way file transfer.** Send files from the phone to `Downloads/MicMe` on the PC, or drag and drop files onto the desktop app to send them to the phone. Both sides show progress. |
-| 🔌 | **Real USB mode.** With USB debugging on, the PC links to the phone over the cable through `adb reverse` automatically, with no network needed for audio. |
+| 🔌 | **Real USB mode.** With USB debugging on, the PC links to the phone over the cable through `adb reverse` automatically. Audio, video and files all run over the cable with no network. |
 | 🗂️ | **One tab per feature.** Connect, Audio, Camera, Screen and Files each get their own tab on the PC and on the phone. |
 | 🔗 | **QR pairing.** The desktop shows a QR code with every address it can be reached on (USB, hotspot, Wi-Fi). The phone tries them all at once and keeps the first one that answers. A 6-character code allows manual entry. |
 | 🔄 | **Rotation and gestures.** On the PC: scroll or pinch to zoom, drag to pan, double-click for fullscreen, `R` rotate, `M` mirror, `C` clean feed for OBS. On the phone: double-tap to flip camera, and a lock for auto-rotate, portrait or landscape. |
 | 🎛️ | **Remote control.** Mute, toggle camera, flip, change quality and toggle voice cleanup on the phone from the desktop. |
+| 🛟 | **Recovers by itself.** Dropped links, frozen cameras, busy mics and unplugged speakers are detected and restarted without touching anything. |
 | ⏺️ | **Recording.** Record the incoming audio and video to `Videos/MicMe` as WebM. |
 | 📊 | **Live stats.** Latency, bitrate, resolution, fps, packet loss and jitter. |
 
@@ -42,8 +43,9 @@
  └─────────────────────────────────────────────────────┘        └──────────────────────────────────────────┘
 ```
 
-* **Audio** is captured by a small native Kotlin module (`mobile/modules/micme-audio`) using AudioRecord: 48 kHz mono PCM16 in 20 ms frames, sent as binary WebSocket messages to `/audio`. On the PC an AudioWorklet plays it through a ~60 ms jitter buffer that never grows past 200 ms. This path doesn't depend on WebRTC, so it works over hotspot, USB tethering, plain USB (`adb reverse`) and Wi-Fi.
+* **Audio** is captured by a small native Kotlin module (`mobile/modules/micme-audio`) using AudioRecord: 48 kHz mono PCM16 in 20 ms frames, sent as binary WebSocket messages to `/audio`. On the PC an AudioWorklet plays it through an adaptive jitter buffer (about 40–180 ms) that also corrects clock drift between the two devices. This path doesn't depend on WebRTC, so it works over hotspot, USB tethering, plain USB (`adb reverse`) and Wi-Fi.
 * **Camera and screen** go straight from phone to PC over WebRTC on the local link. Nothing passes through the internet. Android's WebRTC normally ignores the phone's own hotspot and tethering interfaces; a config plugin turns that off (`WebRTC-AndroidNetworkMonitor-IsAdapterAvailable/Disabled/`), so video works on those links too.
+* **Video fallback.** When no direct path works (plain USB, or a firewall that blocks UDP), video goes through a small TURN-over-TCP relay inside the desktop app, on the same port 8787. It only accepts the paired phone and only relays to this computer.
 * **Signaling** is a small WebSocket relay inside the desktop app. The phone must present the current pairing code, and wrong codes are rate-limited.
 * **Files** use plain HTTP, the same approach as [LocalSend](https://github.com/localsend/localsend). Each pairing issues a random session token that every file request must carry.
 * **USB** works two ways: plain USB with USB debugging (`adb reverse`, set up automatically when adb is installed), or *USB tethering*, which turns the cable into a network link.
@@ -111,6 +113,10 @@ Install the APK, then for development run `npm run mobile` and open the dev buil
 > ```
 > Adding `-PreactNativeArchitectures=arm64-v8a` to the Gradle command builds only for 64-bit phones, which is much faster.
 
+### Build both on GitHub
+
+Run the **Build apps** workflow from the repository's Actions tab (or push a `v*` tag). The installers and APK appear as artifacts.
+
 ## Connecting
 
 1. Open **MicMe** on the PC. It shows a QR code and the links it can see.
@@ -156,8 +162,7 @@ micme/
 ## Known limitations
 
 * Screen sharing and the native audio pipe are Android only. iOS would need its own audio module and a Broadcast Upload Extension.
-* Plain-USB mode carries audio, files and control. Camera and screen video need a network link too (hotspot, tethering or Wi-Fi).
-* Some Android versions pause the microphone while the app is in the background, unless you're screen sharing. Keep MicMe in front for mic-only use; the screen stays awake automatically.
+* Video over plain USB and background streaming need version 1.2 or newer of both apps.
 * Guest and corporate Wi-Fi networks often block device-to-device traffic. Use a hotspot or USB instead.
 * Using the phone as a mic or camera inside other apps relies on VB-CABLE or OBS, because MicMe does not install its own audio or camera drivers.
 

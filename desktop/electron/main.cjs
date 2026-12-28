@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, session, Menu, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, Menu, dialog, powerSaveBlocker } = require('electron');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -7,10 +7,14 @@ const { createSignalingServer } = require('./server.cjs');
 const { listAddresses } = require('./network.cjs');
 const { newCode, pairingUrl } = require('./pairing.cjs');
 const { createAdbBridge } = require('./adb.cjs');
+const { createRecordings } = require('./recordings.cjs');
 
 // Advertise real LAN IPs in ICE candidates instead of *.local mDNS names,
-// which phones on a hotspot/USB link often cannot resolve.
-app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+// which phones on a hotspot/USB link often cannot resolve. The second feature
+// stops video when another window covers MicMe, which breaks OBS capture.
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns,CalculateNativeWinOcclusion');
+// The TURN relay (plain USB, blocked UDP) talks to the renderer over loopback.
+app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 if (!app.requestSingleInstanceLock()) {
@@ -28,12 +32,28 @@ let win = null;
 let server = null;
 let adbBridge = null;
 let usbDevices = [];
+let awake = null;
+const recordings = createRecordings(() => path.join(app.getPath('videos'), 'MicMe'));
 
-function info() {
+function currentHosts() {
   const hosts = addresses.map((a) => a.address);
   // Phones plugged in with USB debugging reach us at 127.0.0.1 via `adb reverse`.
   if (usbDevices.length) hosts.unshift('127.0.0.1');
   else hosts.push('127.0.0.1');
+  return hosts;
+}
+
+/** Keeps the PC from sleeping while a phone is connected. */
+function keepAwake(on) {
+  if (on && awake === null) awake = powerSaveBlocker.start('prevent-app-suspension');
+  else if (!on && awake !== null) {
+    powerSaveBlocker.stop(awake);
+    awake = null;
+  }
+}
+
+function info() {
+  const hosts = currentHosts();
   return {
     name: computerName,
     code,
@@ -55,7 +75,10 @@ function refreshAddresses() {
   const next = listAddresses();
   const changed = JSON.stringify(next) !== JSON.stringify(addresses);
   addresses = next;
-  if (changed) pushInfo();
+  if (changed) {
+    pushInfo();
+    server?.pushHosts();
+  }
 }
 
 function createWindow() {
@@ -78,6 +101,11 @@ function createWindow() {
     },
   });
   win.once('ready-to-show', () => win.show());
+  // The phone and server outlive a renderer crash; reloading picks the stream back up.
+  win.webContents.on('render-process-gone', (_e, d) => {
+    recordings.closeAll();
+    if (d.reason !== 'clean-exit') setTimeout(() => !win.isDestroyed() && win.reload(), 500);
+  });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e, url) => {
     if (!DEV_URL || !url.startsWith(DEV_URL)) e.preventDefault();
@@ -91,12 +119,6 @@ function downloadsDir() {
   return path.join(app.getPath('downloads'), 'MicMe');
 }
 
-function stamp() {
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-}
-
 ipcMain.handle('micme:info', () => info());
 ipcMain.handle('micme:new-code', () => {
   code = newCode();
@@ -108,13 +130,11 @@ ipcMain.handle('micme:refresh-network', () => {
   refreshAddresses();
   return info();
 });
-ipcMain.handle('micme:save-recording', async (_e, bytes, ext) => {
-  const safeExt = ext === 'mp4' ? 'mp4' : 'webm';
-  const dir = path.join(app.getPath('videos'), 'MicMe');
-  await fs.promises.mkdir(dir, { recursive: true });
-  const file = path.join(dir, `MicMe-${stamp()}.${safeExt}`);
-  await fs.promises.writeFile(file, Buffer.from(bytes));
-  shell.showItemInFolder(file);
+ipcMain.handle('micme:rec-start', () => recordings.start());
+ipcMain.handle('micme:rec-chunk', (_e, id, bytes) => recordings.append(id, bytes));
+ipcMain.handle('micme:rec-stop', async (_e, id, reveal) => {
+  const file = await recordings.stop(id);
+  if (file && reveal) shell.showItemInFolder(file);
   return file;
 });
 ipcMain.handle('micme:send-files', async (_e, paths) => {
@@ -162,7 +182,10 @@ app.whenReady().then(async () => {
     adminSecret,
     name: computerName,
     downloadsDir: downloadsDir(),
+    getHosts: currentHosts,
     onEvent: (e) => {
+      if (e.type === 'phone-joined') keepAwake(true);
+      if (e.type === 'phone-left') keepAwake(false);
       if (e.type === 'transfer' && win && !win.isDestroyed()) win.webContents.send('micme:transfer', e);
     },
   });
@@ -179,6 +202,7 @@ app.whenReady().then(async () => {
       onChange: (list) => {
         usbDevices = list;
         pushInfo();
+        server.pushHosts();
       },
     });
     adbBridge.start();
@@ -196,5 +220,6 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   adbBridge?.stop();
+  recordings.closeAll();
   server?.close();
 });

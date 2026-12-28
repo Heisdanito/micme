@@ -220,7 +220,7 @@ export function StreamScreen({
               ) : st.cam && snap.previewUrl ? (
                 <RTCView streamURL={snap.previewUrl} style={StyleSheet.absoluteFill} objectFit="cover" mirror={st.facing === 'front'} />
               ) : (
-                <Empty icon="videocam-off-outline" text="Camera is off" />
+                <Empty icon="videocam-off-outline" text={snap.videoError || 'Camera is off'} />
               )}
               {st.cam && !screen && (
                 <View style={styles.previewTag}>

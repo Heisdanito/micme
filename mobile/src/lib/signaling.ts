@@ -1,3 +1,4 @@
+import { later } from '../../modules/micme-audio';
 import type { Pairing } from './pairing';
 
 export type SignalMessage = { t: string; [key: string]: any };
@@ -19,7 +20,7 @@ export function openFirstReachable(
     const finish = (err?: Error, win?: { ws: WebSocket; host: string }) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cancelTimer();
       for (const s of sockets) {
         if (!win || s !== win.ws) {
           s.onopen = s.onerror = s.onclose = null;
@@ -30,7 +31,7 @@ export function openFirstReachable(
       else reject(err);
     };
 
-    const timer = setTimeout(
+    const cancelTimer = later(
       () => finish(new Error(`Couldn't reach ${pairing.name}. Check that both devices share the hotspot, Wi-Fi or USB link and the desktop app is open.`)),
       timeoutMs,
     );

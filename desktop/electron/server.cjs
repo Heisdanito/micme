@@ -1,13 +1,18 @@
 const http = require('node:http');
+const net = require('node:net');
 const { WebSocketServer } = require('ws');
 const crypto = require('node:crypto');
 const { safeEqual } = require('./pairing.cjs');
 const { createTransfers } = require('./transfers.cjs');
+const { createTurnRelay, looksLikeTurn } = require('./turn.cjs');
 
 const PHONE_TO_DESKTOP = new Set(['offer', 'ice', 'state', 'bye']);
 const DESKTOP_TO_PHONE = new Set(['answer', 'ice', 'control', 'renegotiate']);
 const MAX_BAD_ATTEMPTS = 6;
 const BLOCK_MS = 60_000;
+const FIRST_BYTE_MS = 10_000;
+const HTTP_IDLE_MS = 60_000;
+const TURN_USER = 'micme';
 
 function isLoopback(addr = '') {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
@@ -17,21 +22,36 @@ function cleanAddr(addr = '') {
   return addr.replace(/^::ffff:/, '');
 }
 
+/** Returns null for request targets that aren't valid URLs, which would otherwise throw. */
+function parseUrl(target) {
+  try {
+    return new URL(target, 'http://localhost');
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Tiny signaling relay. The desktop renderer and one phone connect here and
- * swap WebRTC offer/answer/ICE messages. Media never passes through this
- * server: it flows peer-to-peer over the LAN, hotspot or USB-tether link.
+ * swap WebRTC offer/answer/ICE messages. Video normally flows peer-to-peer
+ * over the LAN, hotspot or USB-tether link; when that isn't possible (plain
+ * USB, blocked UDP) it falls back to the TURN relay on this same port.
  */
-function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEvent = () => {} }) {
+function createSignalingServer({ getCode, adminSecret, name, downloadsDir, getHosts = () => [], onEvent = () => {} }) {
   let desktop = null;
   let phone = null;
   let phoneInfo = null;
+  let leaveReason = 'lost'; // why the phone went away: lost | bye | kicked
   let phoneToken = null; // issued on pairing, required for file transfer
   const bad = new Map(); // ip -> { count, until }
   const transfers = createTransfers({ downloadsDir, onEvent: (e) => onEvent(e) });
 
   const httpServer = http.createServer((req, res) => {
-    const url = new URL(req.url, 'http://localhost');
+    const url = parseUrl(req.url);
+    if (!url) {
+      res.writeHead(400).end();
+      return;
+    }
     if (url.pathname.startsWith('/api/')) {
       const token = req.headers['x-micme-token'];
       if (!phoneToken || !token || !safeEqual(token, phoneToken)) {
@@ -57,13 +77,42 @@ function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEve
     res.end(`MicMe is running on ${name}. Open the MicMe phone app and scan the QR code.\n`);
   });
 
+  // Large uploads over slow links can take longer than Node's 5 minute default.
+  httpServer.requestTimeout = 0;
+  httpServer.setTimeout(HTTP_IDLE_MS); // but a silent connection is dropped
+
+  const turn = createTurnRelay({ getCredential: () => (phoneToken ? { username: TURN_USER, credential: phoneToken } : null) });
+
+  // One port for everything: HTTP, WebSocket and TURN are told apart by the first byte.
+  const sockets = new Set();
+  const front = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
+    sock.on('error', () => {});
+    sock.setNoDelay(true);
+    const idle = setTimeout(() => sock.destroy(), FIRST_BYTE_MS);
+    sock.once('close', () => clearTimeout(idle));
+    sock.once('data', (first) => {
+      clearTimeout(idle);
+      sock.pause();
+      sock.unshift(first);
+      if (looksLikeTurn(first[0])) turn.handle(sock);
+      else httpServer.emit('connection', sock);
+      process.nextTick(() => sock.resume());
+    });
+  });
+
   const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
   // Raw mic audio from the phone: binary PCM16 48 kHz mono frames (MicStream-style).
   const audioWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
   let audioSock = null;
 
   httpServer.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url, 'http://localhost');
+    const url = parseUrl(req.url);
+    if (!url) {
+      socket.destroy();
+      return;
+    }
     if (url.pathname === '/ws') {
       wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
     } else if (url.pathname === '/audio') {
@@ -183,8 +232,17 @@ function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEve
           role = 'phone';
           const d = msg.device && typeof msg.device === 'object' ? msg.device : {};
           phoneInfo = { name: String(d.name || 'Phone').slice(0, 64), os: String(d.os || '').slice(0, 32), ip };
+          leaveReason = 'lost';
           phoneToken = crypto.randomBytes(24).toString('hex');
-          sendTo(ws, { t: 'welcome', name, token: phoneToken });
+          turn.reset(); // relays of the previous session
+          sendTo(ws, {
+            t: 'welcome',
+            name,
+            token: phoneToken,
+            hosts: getHosts(),
+            heartbeat: true, // we answer { t: 'ping' }
+            turn: { username: TURN_USER, credential: phoneToken },
+          });
           sendTo(desktop, { t: 'phone-joined', device: phoneInfo });
           onEvent({ type: 'phone-joined', device: phoneInfo });
           return;
@@ -194,12 +252,16 @@ function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEve
         return;
       }
 
+      if (msg.t === 'ping') {
+        sendTo(ws, { t: 'pong' });
+        return;
+      }
+      if (role === 'phone' && phone === ws && msg.t === 'bye') leaveReason = 'bye';
+      if (role === 'phone' && phone !== ws) return; // replaced by a newer connection
+
       if (role === 'phone' && PHONE_TO_DESKTOP.has(msg.t)) sendTo(desktop, msg);
       else if (role === 'desktop' && DESKTOP_TO_PHONE.has(msg.t)) sendTo(phone, msg);
-      else if (role === 'desktop' && msg.t === 'kick' && phone) {
-        sendTo(phone, { t: 'error', reason: 'Disconnected from the computer.' });
-        phone.close(4001, 'kicked');
-      }
+      else if (role === 'desktop' && msg.t === 'kick') kickPhone();
     });
 
     ws.on('close', () => {
@@ -209,8 +271,10 @@ function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEve
         phoneInfo = null;
         phoneToken = null;
         if (audioSock) audioSock.close();
+        turn.reset();
         transfers.clearOffers();
-        sendTo(desktop, { t: 'phone-left' });
+        // 'lost' lets the desktop hold its place while the phone reconnects.
+        sendTo(desktop, { t: 'phone-left', reason: leaveReason });
         onEvent({ type: 'phone-left' });
       } else if (role === 'desktop' && desktop === ws) {
         desktop = null;
@@ -235,19 +299,19 @@ function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEve
       let port = startPort;
       const tryPort = () => {
         const onError = (err) => {
-          httpServer.off('listening', onListening);
+          front.off('listening', onListening);
           if (err.code === 'EADDRINUSE' && port < startPort + attempts - 1) {
             port += 1;
             tryPort();
           } else reject(err);
         };
         const onListening = () => {
-          httpServer.off('error', onError);
+          front.off('error', onError);
           resolve(port);
         };
-        httpServer.once('error', onError);
-        httpServer.once('listening', onListening);
-        httpServer.listen(port, '0.0.0.0');
+        front.once('error', onError);
+        front.once('listening', onListening);
+        front.listen(port, '0.0.0.0');
       };
       tryPort();
     });
@@ -255,6 +319,7 @@ function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEve
 
   function kickPhone(reason = 'Disconnected from the computer.') {
     if (phone) {
+      leaveReason = 'kicked';
       sendTo(phone, { t: 'error', reason });
       phone.close(4001, 'kicked');
     }
@@ -268,15 +333,23 @@ function createSignalingServer({ getCode, adminSecret, name, downloadsDir, onEve
     return files.length;
   }
 
+  /** Tells the phone about new addresses so it can come back on another link. */
+  function pushHosts() {
+    sendTo(phone, { t: 'hosts', hosts: getHosts() });
+  }
+
   function close() {
     clearInterval(heartbeat);
     for (const ws of [...wss.clients, ...audioWss.clients]) ws.terminate();
     wss.close();
     audioWss.close();
-    return new Promise((r) => httpServer.close(() => r()));
+    return new Promise((r) => {
+      front.close(() => r());
+      for (const s of sockets) s.destroy();
+    });
   }
 
-  return { listen, close, kickPhone, sendFiles, hasPhone: () => !!phone };
+  return { listen, close, kickPhone, sendFiles, pushHosts, hasPhone: () => !!phone };
 }
 
 module.exports = { createSignalingServer };

@@ -2,17 +2,18 @@ import { Icon } from '../components/Icon.jsx';
 import { Meter } from '../components/Meter.jsx';
 import { isVirtualDevice } from '../lib/audio.js';
 
-export function AudioView({ phone, phoneState, audioOn, analyser, health, devices, prefs, setPrefs, control, recorder, outStream }) {
+export function AudioView({ phone, phoneState, audioOn, reconnecting, analyser, health, devices, prefs, setPrefs, control, recorder, outStream }) {
   const micMuted = phoneState?.mic === false;
   const current = devices.find((d) => d.id === prefs.outputId);
   const virtual = devices.find((d) => isVirtualDevice(d.label));
   const usingVirtual = current && isVirtualDevice(current.label);
 
   const state = !phone ? 'idle' : !audioOn ? 'waiting' : micMuted ? 'muted' : 'live';
-  const title = { idle: 'No phone connected', waiting: 'Waiting for audio…', muted: 'Phone mic is muted', live: 'Streaming audio' }[state];
+  const missing = prefs.outputId !== 'default' && devices.length > 0 && !current;
+  const title = { idle: 'No phone connected', waiting: reconnecting ? 'Reconnecting to your phone…' : 'Waiting for audio…', muted: 'Phone mic is muted', live: 'Streaming audio' }[state];
   const sub = {
     idle: 'Pair your phone on the Connect tab.',
-    waiting: 'Open MicMe on the phone. Audio starts as soon as it connects.',
+    waiting: reconnecting ? 'The connection dropped. Audio resumes by itself when the phone is back.' : 'Open MicMe on the phone. Audio starts as soon as it connects.',
     muted: 'Unmute here or on the phone.',
     live: usingVirtual ? `Other apps can use it as a mic: choose “CABLE Output”.` : 'Playing on this computer.',
   }[state];
@@ -34,7 +35,7 @@ export function AudioView({ phone, phoneState, audioOn, analyser, health, device
             </button>
             <button
               className={`btn ${recorder.recording ? 'danger' : 'secondary'}`}
-              disabled={!audioOn}
+              disabled={!audioOn && !recorder.recording}
               onClick={() => (recorder.recording ? recorder.stop() : recorder.start(null, outStream))}
             >
               <Icon name={recorder.recording ? 'stop' : 'record'} size={14} /> {recorder.recording ? 'Stop' : 'Record'}
@@ -68,6 +69,7 @@ export function AudioView({ phone, phoneState, audioOn, analyser, health, device
             <span>Send phone audio to</span>
             <select value={prefs.outputId} onChange={(e) => setPrefs({ outputId: e.target.value })}>
               {devices.length === 0 && <option value="default">System default</option>}
+              {missing && <option value={prefs.outputId}>Unplugged device (using system default)</option>}
               {devices.map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.label}

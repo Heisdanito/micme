@@ -63,9 +63,9 @@ export default function App() {
   }, []);
 
   const onPcm = useCallback((buf) => pushRef.current?.(buf), []);
-  const { phone, phoneState, stream, linkState, audioOn, stats, control, kick } = useReceiver(info, onPcm);
+  const { phone, reconnecting, phoneState, stream, linkState, audioOn, stats, control, kick } = useReceiver(info, onPcm);
   const devices = useOutputDevices();
-  const { engine, health, push } = useAudioEngine(!!phone, prefs);
+  const { engine, health, push } = useAudioEngine(!!phone, prefs, devices);
   pushRef.current = push;
   const recorder = useRecorder();
 
@@ -81,13 +81,20 @@ export default function App() {
     if (!phone && recorder.recording) recorder.stop();
   }, [phone, recorder]);
 
+  // Keep recording across a video reconnect or an audio device change.
+  const { follow } = recorder;
+  const outStream = engine?.outStream;
+  useEffect(() => {
+    if (outStream) follow(stream, outStream);
+  }, [stream, outStream, follow]);
+
   const toggleClean = useCallback(() => setClean((c) => !c), []);
   const current = TABS.find((t) => t.id === tab);
   const activeTransfers = transfers.filter((t) => t.state === 'active' || t.state === 'queued').length;
 
-  const status = !phone ? 'Not connected' : audioOn ? 'Connected' : 'Connecting';
+  const status = !phone ? 'Not connected' : reconnecting ? 'Reconnecting' : audioOn ? 'Connected' : 'Connecting';
   const tone = !phone ? 'idle' : audioOn ? 'live' : 'busy';
-  const videoProps = { phone, phoneState, stream, linkState, stats, control, recorder, outStream: engine?.outStream, clean, onToggleClean: toggleClean };
+  const videoProps = { phone, reconnecting, phoneState, stream, linkState, stats, control, recorder, outStream, clean, onToggleClean: toggleClean };
 
   return (
     <div className={`shell ${clean ? 'clean' : ''}`}>
@@ -139,6 +146,7 @@ export default function App() {
             <h1>{current.title}</h1>
             <p className="muted">{current.sub}</p>
           </div>
+          {recorder.error && !recorder.recording && <span className="pill rec">{recorder.error}</span>}
           {recorder.recording && (
             <span className="pill rec">
               <i />
@@ -153,6 +161,7 @@ export default function App() {
               phone={phone}
               phoneState={phoneState}
               audioOn={audioOn}
+              reconnecting={reconnecting}
               analyser={engine?.analyser}
               health={health}
               devices={devices}
@@ -160,7 +169,7 @@ export default function App() {
               setPrefs={setPrefs}
               control={control}
               recorder={recorder}
-              outStream={engine?.outStream}
+              outStream={outStream}
             />
           )}
           {tab === 'camera' && <VideoView mode="camera" {...videoProps} />}
